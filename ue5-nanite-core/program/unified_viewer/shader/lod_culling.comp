@@ -1,0 +1,518 @@
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+
+layout(set = 0, binding = 0) buffer BindlessBuffer {
+    uint data[];
+} buffers[];
+
+layout(push_constant) uniform constant {
+    uint swapchain_idx;
+    uint frame_number_u32;
+    uint use_bvh_culling;    // 0: 传统剔除, 1: BVH剔除
+    uint debug_mode;         // 0: 正常, 1: 显示BVH节点, 2: 显示剔除统计
+} push_constants;
+
+uint num_swapchain_image() {
+    return buffers[0].data[0];
+}
+
+struct Cluster {
+    vec4 lod_bounds;          // xyz: center, w: radius
+    vec4 parent_lod_bounds;   // xyz: parent center, w: parent radius
+    float lod_error;
+    float max_parent_lod_error;
+    uint group_id;
+    uint mip_level;
+};
+
+struct BVHNode {
+    vec3 bmin;
+    vec3 bmax;
+    int child1_index;
+    int cluster_index;
+    uint element_count;
+    uint depth;
+    uint split_axis;
+    uint padding;
+};
+
+struct FrameContext {
+    mat4 vp_mat;
+    mat4 v_mat;
+    uint view_mode;
+    uint display_ext_edge;
+};
+
+struct PerformanceStats {
+    uint visible_clusters;
+    uint total_clusters;
+    uint frame_number;
+    uint draw_calls;
+    uint frustum_culled;
+    uint lod_culled;
+    uint bvh_nodes_tested;
+    uint bvh_leaves_visited;
+    float cpu_cull_time_ms;
+    float gpu_data_prep_time_ms;
+    float gpu_render_time_ms;
+    float gpu_total_time_ms;
+    float frame_time_ms;
+    uint padding;
+};
+
+// 获取cluster信息
+Cluster get_cluster(uint cluster_id) {
+    Cluster cluster;
+    uint idx = 1 + 3 * num_swapchain_image();
+    uint ofs = 4 + 16 * cluster_id;
+
+    cluster.lod_bounds.x = uintBitsToFloat(buffers[idx].data[4 + ofs]);
+    cluster.lod_bounds.y = uintBitsToFloat(buffers[idx].data[5 + ofs]);
+    cluster.lod_bounds.z = uintBitsToFloat(buffers[idx].data[6 + ofs]);
+    cluster.lod_bounds.w = uintBitsToFloat(buffers[idx].data[7 + ofs]);
+
+    cluster.parent_lod_bounds.x = uintBitsToFloat(buffers[idx].data[8 + ofs]);
+    cluster.parent_lod_bounds.y = uintBitsToFloat(buffers[idx].data[9 + ofs]);
+    cluster.parent_lod_bounds.z = uintBitsToFloat(buffers[idx].data[10 + ofs]);
+    cluster.parent_lod_bounds.w = uintBitsToFloat(buffers[idx].data[11 + ofs]);
+
+    cluster.lod_error = uintBitsToFloat(buffers[idx].data[12 + ofs]);
+    cluster.max_parent_lod_error = uintBitsToFloat(buffers[idx].data[13 + ofs]);
+    
+    cluster.group_id = buffers[idx].data[14 + ofs];
+    cluster.mip_level = buffers[idx].data[15 + ofs];
+    
+    return cluster;
+}
+
+// 获取帧上下文
+FrameContext get_frame_context() {
+    uint idx = push_constants.swapchain_idx + 1 + 2 * num_swapchain_image();
+    FrameContext context;
+    
+    for (int i = 0; i < 4; i++) {
+        vec4 p;
+        p.x = uintBitsToFloat(buffers[idx].data[i * 4]);
+        p.y = uintBitsToFloat(buffers[idx].data[i * 4 + 1]);
+        p.z = uintBitsToFloat(buffers[idx].data[i * 4 + 2]);
+        p.w = uintBitsToFloat(buffers[idx].data[i * 4 + 3]);
+        context.vp_mat[i] = p;
+    }
+    
+    for (int i = 0; i < 4; i++) {
+        vec4 p;
+        p.x = uintBitsToFloat(buffers[idx].data[i * 4 + 16]);
+        p.y = uintBitsToFloat(buffers[idx].data[i * 4 + 1 + 16]);
+        p.z = uintBitsToFloat(buffers[idx].data[i * 4 + 2 + 16]);
+        p.w = uintBitsToFloat(buffers[idx].data[i * 4 + 3 + 16]);
+        context.v_mat[i] = p;
+    }
+    
+    context.view_mode = buffers[idx].data[32];
+    context.display_ext_edge = buffers[idx].data[33];
+    
+    return context;
+}
+
+// 获取cluster总数
+uint get_num_clusters() {
+    uint idx = 1 + 3 * num_swapchain_image();
+    return buffers[idx].data[0];
+}
+
+// 获取BVH数据偏移（从原始打包数据中）
+uint get_bvh_data_offset() {
+    uint idx = 1 + 3 * num_swapchain_image();
+    return buffers[idx].data[2]; // packed_data[2]存储BVH数据偏移
+}
+
+// 获取BVH节点数量
+uint get_num_bvh_nodes() {
+    uint bvh_offset = get_bvh_data_offset();
+    if (bvh_offset == 0) return 0;
+    return buffers[0].data[bvh_offset];
+}
+
+// 获取BVH节点
+BVHNode get_bvh_node(uint node_index) {
+    BVHNode node;
+    
+    uint bvh_offset = get_bvh_data_offset();
+    if (bvh_offset == 0 || node_index >= get_num_bvh_nodes()) {
+        // 返回无效节点
+        node.bmin = vec3(0);
+        node.bmax = vec3(0);
+        node.child1_index = -1;
+        node.cluster_index = -1;
+        node.element_count = 0;
+        return node;
+    }
+    
+    // 每个BVH节点占用8个uint32_t（32字节对齐）
+    uint node_size = 8;
+    uint ofs = bvh_offset + 4 + node_index * node_size;
+    
+    node.bmin.x = uintBitsToFloat(buffers[0].data[ofs]);
+    node.bmin.y = uintBitsToFloat(buffers[0].data[ofs + 1]);
+    node.bmin.z = uintBitsToFloat(buffers[0].data[ofs + 2]);
+    
+    node.bmax.x = uintBitsToFloat(buffers[0].data[ofs + 3]);
+    node.bmax.y = uintBitsToFloat(buffers[0].data[ofs + 4]);
+    node.bmax.z = uintBitsToFloat(buffers[0].data[ofs + 5]);
+    
+    node.child1_index = int(buffers[0].data[ofs + 6]);
+    node.cluster_index = int(buffers[0].data[ofs + 7]);
+    node.element_count = buffers[0].data[ofs + 8] & 0xFFFF;
+    node.depth = buffers[0].data[ofs + 9];
+    node.split_axis = buffers[0].data[ofs + 10];
+    
+    return node;
+}
+
+// 获取性能统计缓冲区索引
+uint get_perf_buffer_idx() {
+    return 1 + 4 * num_swapchain_image() + push_constants.swapchain_idx;
+}
+
+// 初始化间接绘制参数和性能统计
+void init_args(uint perf_idx) {
+    uint idx1 = push_constants.swapchain_idx + 1;
+    
+    // 初始化间接绘制参数
+    buffers[idx1].data[0] = 128 * 3;  // vertexCountPerInstance
+    buffers[idx1].data[1] = 0;        // instanceCount (will be updated)
+    buffers[idx1].data[2] = 0;        // firstVertex
+    buffers[idx1].data[3] = 0;        // firstInstance
+    
+    buffers[idx1].data[4] = 0;        // 保留
+    buffers[idx1].data[5] = 0;        // 保留
+    buffers[idx1].data[6] = 0;        // 保留
+    buffers[idx1].data[7] = 0;        // 保留
+    
+    // 初始化性能统计
+    PerformanceStats perf_stats;
+    perf_stats.visible_clusters = 0;
+    perf_stats.total_clusters = get_num_clusters();
+    perf_stats.frame_number = push_constants.frame_number_u32;
+    perf_stats.draw_calls = 0;
+    perf_stats.frustum_culled = 0;
+    perf_stats.lod_culled = 0;
+    perf_stats.bvh_nodes_tested = 0;
+    perf_stats.bvh_leaves_visited = 0;
+    
+    // 写入性能统计
+    for (int i = 0; i < 8; i++) {
+        uint value = 0;
+        if (i == 0) value = perf_stats.visible_clusters;
+        else if (i == 1) value = perf_stats.total_clusters;
+        else if (i == 2) value = perf_stats.frame_number;
+        else if (i == 3) value = perf_stats.draw_calls;
+        else if (i == 4) value = perf_stats.frustum_culled;
+        else if (i == 5) value = perf_stats.lod_culled;
+        else if (i == 6) value = perf_stats.bvh_nodes_tested;
+        else if (i == 7) value = perf_stats.bvh_leaves_visited;
+        
+        buffers[perf_idx].data[i] = value;
+    }
+}
+
+// 添加可见cluster
+void add_cluster(uint cluster_id, uint perf_idx) {
+    uint idx = push_constants.swapchain_idx + 1 + num_swapchain_image();
+    uint idx1 = push_constants.swapchain_idx + 1;
+    
+    uint pos = atomicAdd(buffers[idx1].data[1], 1);
+    buffers[idx].data[pos] = cluster_id;
+    
+    // 原子增加可见簇数量
+    atomicAdd(buffers[perf_idx].data[0], 1);
+}
+
+// LOD测试函数
+bool check_lod(mat4 v_mat, vec4 bounds, float error) {
+    vec3 p = (v_mat * vec4(bounds.xyz, 1)).xyz;
+    float d = max(length(p) - bounds.w, 0);
+    float theta = radians(40.0) / 1080.0; // 假设屏幕高度1080像素
+    return theta * d >= error;
+}
+
+// 精确的视锥体剔除函数
+bool frustum_cull_test(mat4 vp_mat, vec4 sphere_bounds) {
+    // 将球体转换到裁剪空间
+    vec4 clip_pos = vp_mat * vec4(sphere_bounds.xyz, 1.0);
+    
+    // 提取6个裁剪平面
+    vec4 planes[6];
+    
+    // 左平面: row0 + row3
+    planes[0] = vp_mat[0] + vp_mat[3];
+    // 右平面: -row0 + row3
+    planes[1] = -vp_mat[0] + vp_mat[3];
+    // 下平面: row1 + row3
+    planes[2] = vp_mat[1] + vp_mat[3];
+    // 上平面: -row1 + row3
+    planes[3] = -vp_mat[1] + vp_mat[3];
+    // 近平面: row2 + row3
+    planes[4] = vp_mat[2] + vp_mat[3];
+    // 远平面: -row2 + row3
+    planes[5] = -vp_mat[2] + vp_mat[3];
+    
+    // 归一化平面
+    for (int i = 0; i < 6; i++) {
+        float len = length(planes[i].xyz);
+        if (len > 0.0) {
+            planes[i] /= len;
+        }
+    }
+    
+    // 检查球体是否在所有平面内侧
+    float radius = sphere_bounds.w;
+    for (int i = 0; i < 6; i++) {
+        float distance = dot(planes[i], vec4(sphere_bounds.xyz, 1.0)) + radius;
+        if (distance < 0.0) {
+            return false; // 球体在平面外侧
+        }
+    }
+    
+    return true;
+}
+
+// AABB包围盒视锥体测试（用于BVH节点）
+bool aabb_frustum_test(mat4 vp_mat, vec3 bmin, vec3 bmax) {
+    // 测试包围盒的8个顶点
+    vec3 corners[8] = {
+        vec3(bmin.x, bmin.y, bmin.z),
+        vec3(bmax.x, bmin.y, bmin.z),
+        vec3(bmin.x, bmax.y, bmin.z),
+        vec3(bmax.x, bmax.y, bmin.z),
+        vec3(bmin.x, bmin.y, bmax.z),
+        vec3(bmax.x, bmin.y, bmax.z),
+        vec3(bmin.x, bmax.y, bmax.z),
+        vec3(bmax.x, bmax.y, bmax.z)
+    };
+    
+    // 检查每个裁剪平面
+    for (int plane_idx = 0; plane_idx < 6; plane_idx++) {
+        // 构建平面方程: Ax + By + Cz + D = 0
+        vec4 plane;
+        if (plane_idx == 0) plane = vp_mat[0] + vp_mat[3]; // 左
+        else if (plane_idx == 1) plane = -vp_mat[0] + vp_mat[3]; // 右
+        else if (plane_idx == 2) plane = vp_mat[1] + vp_mat[3]; // 下
+        else if (plane_idx == 3) plane = -vp_mat[1] + vp_mat[3]; // 上
+        else if (plane_idx == 4) plane = vp_mat[2] + vp_mat[3]; // 近
+        else plane = -vp_mat[2] + vp_mat[3]; // 远
+        
+        // 归一化平面
+        float len = length(plane.xyz);
+        if (len > 0.0) {
+            plane /= len;
+        }
+        
+        // 检查是否所有顶点都在平面外侧
+        bool all_outside = true;
+        for (int i = 0; i < 8; i++) {
+            float dist = dot(plane, vec4(corners[i], 1.0));
+            if (dist >= 0.0) {
+                all_outside = false;
+                break;
+            }
+        }
+        
+        if (all_outside) {
+            return false; // 整个包围盒在平面外侧
+        }
+    }
+    
+    return true;
+}
+
+// 传统逐个cluster剔除
+void traditional_cluster_culling(uint perf_idx) {
+    uint num_clusters = get_num_clusters();
+    FrameContext context = get_frame_context();
+    
+    for (uint cluster_id = 0; cluster_id < num_clusters; cluster_id++) {
+        Cluster cluster = get_cluster(cluster_id);
+        
+        // 视锥体剔除
+        bool frustum_visible = frustum_cull_test(context.vp_mat, cluster.lod_bounds);
+        
+        if (!frustum_visible) {
+            atomicAdd(buffers[perf_idx].data[4], 1); // frustum_culled
+        } else {
+            bool parent_chk = check_lod(context.v_mat, cluster.parent_lod_bounds, cluster.max_parent_lod_error);
+            bool cluster_chk = check_lod(context.v_mat, cluster.lod_bounds, cluster.lod_error);
+            
+            if (!parent_chk && cluster_chk) {
+                add_cluster(cluster_id, perf_idx);
+            } else {
+                atomicAdd(buffers[perf_idx].data[5], 1); // lod_culled
+            }
+        }
+    }
+}
+
+// BVH遍历剔除
+void bvh_cluster_culling(uint perf_idx) {
+    uint num_bvh_nodes = get_num_bvh_nodes();
+    if (num_bvh_nodes == 0) {
+        // 如果没有BVH数据，回退到传统剔除
+        traditional_cluster_culling(perf_idx);
+        return;
+    }
+    
+    FrameContext context = get_frame_context();
+    
+    // 使用栈进行BVH遍历
+    uint stack[32];
+    uint stack_ptr = 0;
+    stack[stack_ptr++] = 0; // 从根节点开始
+    
+    while (stack_ptr > 0) {
+        uint node_idx = stack[--stack_ptr];
+        BVHNode node = get_bvh_node(node_idx);
+        
+        // 统计BVH节点测试次数
+        atomicAdd(buffers[perf_idx].data[6], 1); // bvh_nodes_tested
+        
+        // 跳过无效节点
+        if (node.child1_index == -1 && node.element_count == 0) {
+            continue;
+        }
+        
+        // AABB视锥体剔除
+        bool frustum_visible = aabb_frustum_test(context.vp_mat, node.bmin, node.bmax);
+        
+        if (!frustum_visible) {
+            atomicAdd(buffers[perf_idx].data[4], 1); // frustum_culled
+            continue;
+        }
+        
+        if (node.element_count > 0) {
+            // 叶子节点：处理cluster
+            atomicAdd(buffers[perf_idx].data[7], 1); // bvh_leaves_visited
+            
+            uint cluster_id = uint(node.cluster_index);
+            if (cluster_id < get_num_clusters()) {
+                Cluster cluster = get_cluster(cluster_id);
+                
+                // LOD测试
+                bool parent_chk = check_lod(context.v_mat, cluster.parent_lod_bounds, cluster.max_parent_lod_error);
+                bool cluster_chk = check_lod(context.v_mat, cluster.lod_bounds, cluster.lod_error);
+                
+                if (!parent_chk && cluster_chk) {
+                    add_cluster(cluster_id, perf_idx);
+                } else {
+                    atomicAdd(buffers[perf_idx].data[5], 1); // lod_culled
+                }
+            }
+        } else {
+            // 内部节点：添加子节点到栈
+            // 注意：这里我们简单地将两个子节点都加入栈中
+            // 实际可以根据需要实现更复杂的遍历顺序（如基于距离）
+            
+            uint left_idx = node_idx + 1;
+            uint right_idx = uint(node.child1_index);
+            
+            // 将子节点加入栈（先右后左，后进先出）
+            if (right_idx > 0 && right_idx < num_bvh_nodes) {
+                stack[stack_ptr++] = right_idx;
+            }
+            if (left_idx < num_bvh_nodes) {
+                stack[stack_ptr++] = left_idx;
+            }
+        }
+    }
+}
+
+// 调试模式：显示BVH节点层级
+void debug_bvh_mode(uint perf_idx) {
+    uint num_bvh_nodes = get_num_bvh_nodes();
+    if (num_bvh_nodes == 0) return;
+    
+    FrameContext context = get_frame_context();
+    
+    // 简单地将所有BVH节点都设为可见（用于调试）
+    for (uint node_idx = 0; node_idx < min(num_bvh_nodes, 1000u); node_idx++) {
+        BVHNode node = get_bvh_node(node_idx);
+        
+        if (node.element_count > 0) {
+            // 叶子节点：显示对应的cluster
+            uint cluster_id = uint(node.cluster_index);
+            if (cluster_id < get_num_clusters()) {
+                add_cluster(cluster_id, perf_idx);
+            }
+        }
+        // 内部节点不直接显示
+    }
+    
+    // 更新性能统计以显示调试信息
+    buffers[perf_idx].data[6] = num_bvh_nodes; // bvh_nodes_tested
+    buffers[perf_idx].data[7] = 0; // bvh_leaves_visited (在debug模式下不计数)
+}
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint perf_idx = get_perf_buffer_idx();
+    
+    // 只有工作组0的第一个线程初始化参数
+    if (gl_LocalInvocationIndex == 0 && gl_WorkGroupID.x == 0) {
+        init_args(perf_idx);
+    }
+    
+    barrier();
+    
+    // 等待初始化完成
+    memoryBarrierShared();
+    barrier();
+    
+    // 根据调试模式选择执行路径
+    if (push_constants.debug_mode == 1) {
+        // 调试模式：显示BVH节点
+        if (gl_GlobalInvocationID.x == 0) {
+            debug_bvh_mode(perf_idx);
+        }
+    } else if (push_constants.use_bvh_culling == 1) {
+        // 使用BVH剔除
+        // 只有第一个工作组执行BVH遍历（避免重复工作）
+        if (gl_WorkGroupID.x == 0) {
+            bvh_cluster_culling(perf_idx);
+        }
+    } else {
+        // 传统逐个cluster剔除
+        // 将cluster分配给不同的工作组和线程
+        uint num_clusters = get_num_clusters();
+        uint total_work_groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumWorkGroups.z;
+        uint total_threads = total_work_groups * 32; // 假设每个工作组32个线程
+        
+        uint cluster_id = gl_GlobalInvocationID.x;
+        uint stride = total_threads;
+        
+        FrameContext context = get_frame_context();
+        
+        // 每个线程处理多个cluster（使用stride）
+        while (cluster_id < num_clusters) {
+            Cluster cluster = get_cluster(cluster_id);
+            
+            // 视锥体剔除
+            bool frustum_visible = frustum_cull_test(context.vp_mat, cluster.lod_bounds);
+            
+            if (!frustum_visible) {
+                atomicAdd(buffers[perf_idx].data[4], 1); // frustum_culled
+            } else {
+                bool parent_chk = check_lod(context.v_mat, cluster.parent_lod_bounds, cluster.max_parent_lod_error);
+                bool cluster_chk = check_lod(context.v_mat, cluster.lod_bounds, cluster.lod_error);
+                
+                if (!parent_chk && cluster_chk) {
+                    add_cluster(cluster_id, perf_idx);
+                } else {
+                    atomicAdd(buffers[perf_idx].data[5], 1); // lod_culled
+                }
+            }
+            
+            cluster_id += stride;
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+    "name": "ue5-nanite-viewer",
+    "version": "1.0.0",
+    "dependencies": [
+        "fmt",
+        "glfw3",
+        "assimp",
+        "metis",
+        {
+            "name": "imgui",
+            "features": ["vulkan-binding", "glfw-binding"]
+        }
+    ]
+}
